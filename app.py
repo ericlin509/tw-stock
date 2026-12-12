@@ -1,231 +1,259 @@
-import streamlit as st
-import requests
 import time
-from datetime import datetime
 
-st.set_page_config(
-    page_title="台股 + 美股 自選股",
-    page_icon="📈",
-    layout="centered"
-)
+import pandas as pd
+import requests
+import streamlit as st
 
-# ========== 樣式 ==========
-st.markdown("""
-<style>
-    .stApp { background-color: #0f1419; }
-    .block-container { padding-top: 1.5rem; }
-    h1 { color: #e7ecf3 !important; }
-    .stock-chip {
-        display: inline-block;
-        background: #1a2332;
-        border: 1px solid #2d3a4f;
-        border-radius: 999px;
-        padding: 4px 12px;
-        margin: 4px;
-        color: #e7ecf3;
-        font-size: 0.95rem;
-    }
-    .up { color: #22c55e; font-weight: 600; }
-    .down { color: #ef4444; font-weight: 600; }
-    .flat { color: #94a3b8; }
-</style>
-""", unsafe_allow_html=True)
+# ============================================================
+# 剛起漲優化參數（之後要微調，先改這裡）
+# ============================================================
+# 平衡版：核心條件不能少，但品質用評分分級，不用一道道硬門檻把股票全擋掉。
+# 綜合模式 75分以上=A級強訊號、65-74=B級、55-64=C級觀察。
+VOL_RATIO_MIN = 1.3          # 量比門檻：最新每小時量 / 前10根每小時量中位數
+VOL_RATIO_2BAR_MIN = 1.5     # 2根提早訊號雜訊多，量比要求稍高
+HONG_VOL_RATIO_MIN = 1.4     # 三連紅吞是確認型條件，量比要求介於兩者之間
+BREAKOUT_MIN_PCT = 0.1       # 至少突破整理區高點 0.1%
+BREAKOUT_MAX_PCT = 7.0       # 突破超過 7% 視為已漲一段，不算剛起漲
+BASE_RANGE_MAX_PCT = 20.0    # 突破前10根（約5個交易日）整理區寬度上限
+BASE_TREND_MAX_PCT = 15.0    # 整理區首尾收盤變化上限，避免前段已急漲/急跌
+GAIN_5D_MAX_PCT = 20.0       # 近5個交易日漲幅上限
+MA_DISTANCE_MAX_PCT = 15.0   # 距前20根3H均價上限，避免離均線太遠追高
+CLOSE_POSITION_MIN = 0.55    # 收盤位置下限，過濾明顯長上影
+STRONG_CLOSE_POSITION = 0.65  # 強陽線的收盤位置要求
+STRONG_BODY_MIN_PCT = 0.5    # 強陽線實體至少 0.5%
+MIN_EST_TURNOVER = 5_000_000  # 綜合模式估計整根3H成交金額下限（元）
+SCORE_MIN = 55               # 綜合模式評分門檻（C級觀察起跳）
 
-# ========== 工具函式 ==========
-def detect_market(code: str) -> str:
-    """有數字 → 台股，純英文 → 美股"""
-    return "TW" if any(c.isdigit() for c in code) else "US"
+SLEEP_SEC = 0.6
+HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-def normalize_code(code: str) -> str:
-    return code.strip().upper().replace(".TW", "").replace(".TWO", "").replace(".US", "")
+MODES = [
+    # === 第一優先：剛起漲 ===
+    "剛起漲綜合（整理突破+量增）",
+    "3H 三連紅吞 + 突破區間整理",
+    "最新3根陽線 + 成交量放大 + 突破高點",
+    # === 第二優先：提早觀察 / 單項確認 ===
+    "最新2根陽線 + 成交量放大",
+    "最新3根陽線 + 成交量放大",
+    "最新3根陽線 + 突破高點",
+    # === 其他補充 ===
+    "最新2根連續陽線",
+    "最新3根連續陽線",
+    "最新5根連續陽線",
+    "最近8根中連續3根陽線",
+    "最近6根中有4根以上陽線",
+    "以上任一條件",
+]
 
-def is_valid(code: str, market: str) -> bool:
-    if market == "TW":
-        return 4 <= len(code) <= 6 and code.isalnum()
-    return 1 <= len(code) <= 5 and code.isalpha()
 
-def load_from_url() -> list[dict]:
-    """從網址參數讀取名單"""
-    raw = st.query_params.get("list", "")
-    if not raw:
-        return [
-            {"code": "2330", "market": "TW"},
-            {"code": "2317", "market": "TW"},
-            {"code": "00685L", "market": "TW"},
-            {"code": "AAPL", "market": "US"},
-            {"code": "TSLA", "market": "US"},
-        ]
+@st.cache_data(ttl=3600)
+def get_all_stocks():
     stocks = []
-    for item in raw.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if ":" in item:
-            code, market = item.split(":", 1)
-        else:
-            code = item
-            market = detect_market(code)
-        code = normalize_code(code)
-        if is_valid(code, market):
-            stocks.append({"code": code, "market": market})
-    return stocks
-
-def save_to_url(stocks: list[dict]):
-    """把名單寫回網址"""
-    if not stocks:
-        st.query_params.clear()
-        return
-    # 格式：2330:TW,AAPL:US
-    parts = [f"{s['code']}:{s['market']}" for s in stocks]
-    st.query_params["list"] = ",".join(parts)
-
-def fetch_quote(code: str, market: str) -> dict:
-    """用 Yahoo Finance 查詢（伺服器端，無 CORS 問題）"""
-    symbol = f"{code}.TW" if market == "TW" else code
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=2d"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
     try:
-        r = requests.get(url, headers=headers, timeout=8)
-        r.raise_for_status()
-        data = r.json()
-        meta = data.get("chart", {}).get("result", [{}])[0].get("meta", {})
-        if not meta or meta.get("regularMarketPrice") is None:
-            return {"found": False, "name": "查無資料"}
+        r = requests.get(
+            "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
+            headers=HEADERS,
+            timeout=15,
+        )
+        df = pd.DataFrame(r.json())
+        df = df[df["Code"].str.match(r"^\d{4}$")].copy()
+        for _, row in df.iterrows():
+            stocks.append(
+                {
+                    "Code": row["Code"],
+                    "Name": row["Name"],
+                    "Symbol": row["Code"] + ".TW",
+                    "Market": "上市",
+                    "Volume": pd.to_numeric(row.get("TradeVolume", 0), errors="coerce"),
+                }
+            )
+    except Exception:
+        pass
 
-        price = meta["regularMarketPrice"]
-        prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-        name = meta.get("shortName") or meta.get("longName") or code
-
-        change = None
-        change_pct = None
-        if prev:
-            change = price - prev
-            change_pct = (change / prev) * 100
-
-        return {
-            "found": True,
-            "name": name,
-            "price": price,
-            "change": change,
-            "change_pct": change_pct
-        }
-    except Exception as e:
-        return {"found": False, "name": f"錯誤: {str(e)[:30]}"}
-
-# ========== 主程式 ==========
-st.title("📈 台股 + 美股 自選股")
-st.caption("支援上市、上櫃、ETF、美股｜名單會寫在網址裡，收藏網址即可永久記住")
-
-# 初始化名單
-if "stocks" not in st.session_state:
-    st.session_state.stocks = load_from_url()
-    save_to_url(st.session_state.stocks)
-
-# ----- 新增股票 -----
-st.subheader("新增股票")
-col1, col2 = st.columns([3, 1])
-with col1:
-    new_code = st.text_input(
-        "輸入代號",
-        placeholder="台股 2330 / 00685L 或 美股 AAPL",
-        label_visibility="collapsed"
-    )
-with col2:
-    add_clicked = st.button("新增", use_container_width=True)
-
-if add_clicked and new_code:
-    code = normalize_code(new_code)
-    market = detect_market(code)
-    if not is_valid(code, market):
-        st.error("代號格式不正確（台股 4~6 碼，美股 1~5 個英文字母）")
-    elif any(s["code"] == code and s["market"] == market for s in st.session_state.stocks):
-        st.warning(f"{code} 已經在名單中")
-    else:
-        st.session_state.stocks.append({"code": code, "market": market})
-        save_to_url(st.session_state.stocks)
-        st.success(f"已新增 {code}（{market}）")
-        st.rerun()
-
-# ----- 目前名單 -----
-st.subheader("目前名單")
-if not st.session_state.stocks:
-    st.info("還沒有股票，請先新增")
-else:
-    # 顯示 chips + 刪除按鈕
-    for i, s in enumerate(st.session_state.stocks):
-        c1, c2 = st.columns([5, 1])
-        with c1:
-            st.markdown(f'<span class="stock-chip">{s["code"]} <small style="opacity:0.6">{s["market"]}</small></span>', unsafe_allow_html=True)
-        with c2:
-            if st.button("刪除", key=f"del_{i}", use_container_width=True):
-                st.session_state.stocks.pop(i)
-                save_to_url(st.session_state.stocks)
-                st.rerun()
-
-# ----- 查詢按鈕 -----
-st.divider()
-if st.button("🚀 執行查詢", type="primary", use_container_width=True):
-    if not st.session_state.stocks:
-        st.warning("請先新增至少一檔股票")
-    else:
-        with st.spinner("查詢中…"):
-            results = []
-            for s in st.session_state.stocks:
-                quote = fetch_quote(s["code"], s["market"])
-                results.append({**s, **quote})
-                time.sleep(0.15)  # 避免太快被擋
-
-        st.subheader("查詢結果")
-        st.caption(f"更新時間：{datetime.now().strftime('%H:%M:%S')}")
-
-        # 表格
-        rows = []
-        for r in results:
-            if not r.get("found") or r.get("price") is None:
-                rows.append({
-                    "代號": r["code"],
-                    "市場": r["market"],
-                    "名稱": r.get("name", "查無資料"),
-                    "現價": "—",
-                    "漲跌": "—",
-                    "漲跌幅": "—"
-                })
-            else:
-                change = r["change"]
-                pct = r["change_pct"]
-                sign = "+" if change and change > 0 else ""
-                rows.append({
-                    "代號": r["code"],
-                    "市場": r["market"],
-                    "名稱": r["name"],
-                    "現價": f"{r['price']:.2f}",
-                    "漲跌": f"{sign}{change:.2f}" if change is not None else "—",
-                    "漲跌幅": f"{sign}{pct:.2f}%" if pct is not None else "—"
-                })
-
-        st.dataframe(rows, use_container_width=True, hide_index=True)
-
-        # 簡單文字顏色提示
-        for r in results:
-            if r.get("found") and r.get("change") is not None:
-                color = "up" if r["change"] > 0 else ("down" if r["change"] < 0 else "flat")
-                sign = "+" if r["change"] > 0 else ""
-                st.markdown(
-                    f"**{r['code']}** ({r['market']}) {r['name']}　"
-                    f"<span class='{color}'>{r['price']:.2f}　{sign}{r['change']:.2f} ({sign}{r['change_pct']:.2f}%)</span>",
-                    unsafe_allow_html=True
+    try:
+        r = requests.get(
+            "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
+            headers=HEADERS,
+            timeout=15,
+        )
+        for item in r.json():
+            code = str(item.get("SecuritiesCompanyCode", "")).strip()
+            name = str(item.get("CompanyName", "")).strip()
+            if code.isdigit() and len(code) == 4:
+                stocks.append(
+                    {
+                        "Code": code,
+                        "Name": name,
+                        "Symbol": code + ".TWO",
+                        "Market": "上櫃",
+                        "Volume": pd.to_numeric(
+                            item.get("TradingShares", 0), errors="coerce"
+                        ),
+                    }
                 )
+    except Exception:
+        pass
 
-# ----- 使用說明 -----
-with st.expander("使用說明"):
-    st.markdown("""
-    1. 輸入代號後按「新增」
-    2. 台股可輸入 `2330`、`00685L`、`0050` 等
-    3. 美股輸入 `AAPL`、`TSLA`、`NVDA` 等
-    4. 名單會自動寫進網址，**請收藏完整網址**，下次打開就會是同一組股票
-    5. 按「執行查詢」取得最新股價與漲跌幅
-    """)
+    if not stocks:
+        return pd.DataFrame()
+    return (
+        pd.DataFrame(stocks)
+        .drop_duplicates(subset=["Code"])
+        .sort_values("Volume", ascending=False)
+    )
 
-st.caption("資料來源：Yahoo Finance｜僅供參考，不構成投資建議")
+
+def fetch_1h(symbol):
+    """抓 Yahoo 1H 資料。改抓 1 個月，才有足夠資料看整理區與位置。"""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+    params = {"interval": "1h", "range": "1mo"}
+    try:
+        r = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        data = r.json()
+        result = data["chart"]["result"][0]
+        ts = result["timestamp"]
+        q = result["indicators"]["quote"][0]
+        return pd.DataFrame(
+            {
+                "time": pd.to_datetime(ts, unit="s")
+                .tz_localize("UTC")
+                .tz_convert("Asia/Taipei"),
+                "open": q["open"],
+                "high": q["high"],
+                "low": q["low"],
+                "close": q["close"],
+                "volume": q["volume"],
+            }
+        ).dropna()
+    except Exception:
+        return None
+
+
+def to_3h(df):
+    """
+    合成 3H K 線，並校正上午/下午時長不同造成的量能偏差。
+
+    台股 3H 實際切成 09:00-12:00（3小時）與 12:00-13:30（1.5小時）。
+    量能一律換成「每小時成交量」再比較；盤中未完成的 K 線，
+    用已交易時間估算每小時量，並標記 is_complete=False。
+    """
+    if df is None or len(df) < 3:
+        return None
+
+    df = df.set_index("time")
+    out = (
+        df.resample("3h")
+        .agg(
+            {
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum",
+            }
+        )
+        .dropna()
+        .reset_index()
+    )
+    if out.empty:
+        return None
+
+    now = pd.Timestamp.now(tz="Asia/Taipei")
+    nominal_hours = []
+    effective_hours = []
+    is_complete = []
+
+    for start in out["time"]:
+        if start.hour == 9:
+            nominal = 3.0
+            end = start + pd.Timedelta(hours=3)
+        elif start.hour == 12:
+            nominal = 1.5
+            end = start + pd.Timedelta(hours=1.5)
+        else:
+            nominal = 3.0
+            end = start + pd.Timedelta(hours=3)
+
+        nominal_hours.append(nominal)
+        if now >= end:
+            effective_hours.append(nominal)
+            is_complete.append(True)
+        elif now <= start:
+            effective_hours.append(nominal)
+            is_complete.append(False)
+        else:
+            elapsed = (now - start).total_seconds() / 3600
+            # 開盤後太早時量能外推很不穩，至少用 0.5 小時當分母
+            effective_hours.append(max(elapsed, 0.5))
+            is_complete.append(False)
+
+    out["nominal_hours"] = nominal_hours
+    out["effective_hours"] = effective_hours
+    out["is_complete"] = is_complete
+    out["vol_per_hour"] = out["volume"] / out["effective_hours"]
+    return out
+
+
+def is_yang(row):
+    """嚴格陽線：平盤不算。"""
+    return row["close"] > row["open"]
+
+
+def close_position(row):
+    """收盤在K線高低區間的位置，1=收最高，0=收最低。"""
+    span = row["high"] - row["low"]
+    if span <= 0:
+        return 1.0 if row["close"] >= row["open"] else 0.0
+    return (row["close"] - row["low"]) / span
+
+
+def body_pct(row):
+    if row["open"] <= 0:
+        return 0.0
+    return (row["close"] - row["open"]) / row["open"] * 100
+
+
+def is_strong_yang(row):
+    return (
+        is_yang(row)
+        and body_pct(row) >= STRONG_BODY_MIN_PCT
+        and close_position(row) >= STRONG_CLOSE_POSITION
+    )
+
+
+def consecutive_yang(df3h, n):
+    """最新 n 根皆陽線，且收盤逐根墊高。"""
+    if len(df3h) < n:
+        return False
+    r = df3h.tail(n)
+    if not all(is_yang(r.iloc[i]) for i in range(n)):
+        return False
+    return all(r.iloc[i + 1]["close"] > r.iloc[i]["close"] for i in range(n - 1))
+
+
+def base_stats(df3h, pattern_len, base_len=10):
+    """
+    突破型態之前的整理區統計。
+    pattern_len=3 時，看最後3根之前的10根（約5個交易日）。
+    """
+    if len(df3h) < pattern_len + base_len:
+        return None
+    base = df3h.iloc[-(pattern_len + base_len) : -pattern_len]
+    last_close = df3h.iloc[-1]["close"]
+    base_high = base["high"].max()
+    base_low = base["low"].min()
+    if base_high <= 0 or base_low <= 0:
+        return None
+    return {
+        "base_high": base_high,
+        "base_low": base_low,
+        "breakout_pct": (last_close / base_high - 1) * 100,
+        "base_range_pct": (base_high / base_low - 1) * 100,
+        "base_trend_pct": (base.iloc[-1]["close"] / base.iloc[0]["close"] - 1) * 100,
+    }
+
+
+def compute_metrics(df3h):
+    last = df3h.iloc[-1]
+
+    # 量比：
