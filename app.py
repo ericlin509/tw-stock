@@ -1,4 +1,4 @@
-import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
 import requests
@@ -24,7 +24,7 @@ STRONG_BODY_MIN_PCT = 0.5    # 強陽線實體至少 0.5%
 MIN_EST_TURNOVER = 5_000_000  # 綜合模式估計整根3H成交金額下限（元）
 SCORE_MIN = 55               # 綜合模式評分門檻（C級觀察起跳）
 
-SLEEP_SEC = 0.6
+MAX_WORKERS = 8  # 平行抓取同時檔數（溫和平行，避免被 Yahoo 限流）
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 MODES = [
@@ -103,6 +103,7 @@ def get_all_stocks():
     )
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def fetch_1h(symbol):
     """抓 Yahoo 1H 資料。改抓 1 個月，才有足夠資料看整理區與位置。"""
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
@@ -596,17 +597,29 @@ def main():
             fail_count = 0
             progress = st.progress(0)
             status = st.empty()
+            rows = list(stocks.itertuples())
+            total = len(rows)
+            done = 0
 
-            for i, row in enumerate(stocks.itertuples()):
-                status.text(f"{i+1}/{len(stocks)}  {row.Code} {row.Name} ({row.Market})")
-                df1h = fetch_1h(row.Symbol)
+            # 平行抓取：同時抓 MAX_WORKERS 檔，不再一檔一檔等
+            fetched = {}
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+                futures = {pool.submit(fetch_1h, row.Symbol): row for row in rows}
+                for fut in as_completed(futures):
+                    row = futures[fut]
+                    try:
+                        fetched[row.Code] = fut.result()
+                    except Exception:
+                        fetched[row.Code] = None
+                    done += 1
+                    status.text(f"抓取中 {done}/{total}")
+                    progress.progress(done / total)
+
+            for row in rows:
+                df1h = fetched.get(row.Code)
                 if df1h is None:
                     fail_count += 1
-                    progress.progress((i + 1) / len(stocks))
-                    time.sleep(SLEEP_SEC)
                     continue
-
-                time.sleep(SLEEP_SEC)
                 df3h = to_3h(df1h)
                 hit, reason, metrics = check_conditions(df3h, mode)
                 if hit:
@@ -643,7 +656,6 @@ def main():
                             "時間": last["time"].strftime("%m-%d %H:%M"),
                         }
                     )
-                progress.progress((i + 1) / len(stocks))
 
             status.empty()
 
