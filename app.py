@@ -282,12 +282,26 @@ def compute_metrics(df3h):
     # 估計整根3H成交金額（盤中未完成K用每小時量外推）
     est_turnover = last["close"] * last["vol_per_hour"] * last["nominal_hours"]
 
+    # 過關收盤：盤中掃到時，收盤至少要守住多少才算正式訊號
+    # 取三者最高：收盤位置0.55、前一根高點、整理區高點+0.1%
+    base3_tmp = base_stats(df3h, pattern_len=3)
+    prev_high = df3h.iloc[-2]["high"] if len(df3h) >= 2 else last["high"]
+    required_close = max(
+        last["low"] + CLOSE_POSITION_MIN * (last["high"] - last["low"]),
+        (base3_tmp["base_high"] * (1 + BREAKOUT_MIN_PCT / 100)) if base3_tmp else 0,
+    )
+    # 3號紅吞另外要求收盤站上前一根高點，守價更高
+    required_close_hong = max(required_close, prev_high)
+
     return {
         "vol_ratio": vol_ratio,
         "gain_5d_pct": gain_5d_pct,
         "gain_10d_pct": gain_10d_pct,
         "ma_distance_pct": ma_distance_pct,
         "close_position": close_position(last),
+        "prev_high": prev_high,
+        "required_close": required_close,
+        "required_close_hong": required_close_hong,
         "body_pct": body_pct(last),
         "est_turnover": est_turnover,
         "is_complete": bool(last["is_complete"]),
@@ -619,6 +633,10 @@ def main():
                             "量比": fmt(metrics["vol_ratio"]),
                             "突破%": fmt(metrics["breakout_pct"]),
                             "整理區寬度%": fmt(metrics["base_range_pct"]),
+                            "收盤位置": fmt(metrics["close_position"]),
+                            "過關收盤": round(metrics["required_close"], 2),
+                            "紅吞守價": round(metrics["required_close_hong"], 2),
+                            "前根高點": round(metrics["prev_high"], 2),
                             "成交量": f"{vol:,}",
                             "K線狀態": "已完成" if metrics["is_complete"] else "盤中未完成",
                             "符合條件": reason,
